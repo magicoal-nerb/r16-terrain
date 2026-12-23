@@ -9,6 +9,7 @@ local CHUNK_INCREMENT = 64
 local CHUNK_SIZE = CHUNK_INCREMENT / 4
 local CHUNK_OFFSET = Vector3.new(CHUNK_INCREMENT, CHUNK_INCREMENT, CHUNK_INCREMENT)
 local SPLIT_SIZE = 20000
+local LINE_LIMIT = 2000
 local FOLDER_NAME = "TerrainData"
 
 local WaterMaterial = {
@@ -68,7 +69,7 @@ end
 
 local function save(p)
 	local EncodingService = game:GetService("EncodingService")
-	
+
 	local min, max = getBoundingBox(p)
 	local palette = { AIR }
 	local paletteMap = { [AIR] = 0 }
@@ -93,9 +94,8 @@ local function save(p)
 				)
 
 				local isEmpty = true
-				local data = buffer.create(1 + CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE)
-				buffer.writeu8(data, 0, 1)
-				local id = 1
+				local data = buffer.create(CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE)
+				local id = 0
 
 				for y = 1, CHUNK_SIZE do
 					for x = 1, CHUNK_SIZE do
@@ -121,9 +121,18 @@ local function save(p)
 				end
 
 				if isEmpty then
-					table.insert(chunkPayloads, "\0")
+					table.insert(chunkPayloads, "\0\0")
 				else
-					table.insert(chunkPayloads, buffer.tostring(data))
+					local compressedChunk = EncodingService:CompressBuffer(
+						data,
+						Enum.CompressionAlgorithm.Zstd,
+						22
+					)
+					local cLen = buffer.len(compressedChunk)
+					local lenHeader = buffer.create(2)
+					buffer.writeu16(lenHeader, 0, cLen)
+					table.insert(chunkPayloads, buffer.tostring(lenHeader))
+					table.insert(chunkPayloads, buffer.tostring(compressedChunk))
 				end
 			end
 		end
@@ -135,15 +144,10 @@ local function save(p)
 		buffer.writeu8(header, i, palette[i])
 	end
 
-	local raw = buffer.tostring(header) .. table.concat(chunkPayloads)
-	return EncodingService:CompressBuffer(
-		buffer.fromstring(raw),
-		Enum.CompressionAlgorithm.Zstd,
-		22
-	)
+	return buffer.fromstring(buffer.tostring(header) .. table.concat(chunkPayloads))
 end
 
-local function saveToModules(compressedBuffer)
+local function saveToModules(streamBuffer)
 	local ScriptEditorService = game:GetService("ScriptEditorService")
 	local oldFolder = ReplicatedStorage:FindFirstChild(FOLDER_NAME)
 	if oldFolder then
@@ -154,7 +158,7 @@ local function saveToModules(compressedBuffer)
 	folder.Name = FOLDER_NAME
 	folder.Parent = ReplicatedStorage
 
-	local totalLen = buffer.len(compressedBuffer)
+	local totalLen = buffer.len(streamBuffer)
 	local prefix = "return {"
 	local suffix = "}"
 	local maxBodyLen = SPLIT_SIZE - #prefix - #suffix
@@ -162,10 +166,11 @@ local function saveToModules(compressedBuffer)
 	local index = 1
 	local current = {}
 	local currentLen = 0
+	local lineLen = #prefix
 
 	local function flush()
 		if #current == 0 then return end
-		local source = prefix .. table.concat(current, ",") .. suffix
+		local source = prefix .. table.concat(current) .. suffix
 		local mod = Instance.new("ModuleScript")
 		mod.Name = tostring(index)
 		mod.Parent = folder
@@ -177,19 +182,38 @@ local function saveToModules(compressedBuffer)
 		index = index + 1
 		table.clear(current)
 		currentLen = 0
+		lineLen = #prefix
 	end
 
 	local function pushHex(n)
 		local hexStr = string.format("0x%x", n)
-		local addedLen = (#current == 0) and #hexStr or (#hexStr + 1)
+		local sep = ""
+		local newLineLen = lineLen + #hexStr
 
-		if currentLen + addedLen > maxBodyLen then
-			flush()
-			addedLen = #hexStr
+		if #current > 0 then
+			if lineLen + 1 + #hexStr + #suffix > LINE_LIMIT then
+				sep = ",\n"
+				newLineLen = #hexStr
+			else
+				sep = ","
+				newLineLen = lineLen + 1 + #hexStr
+			end
 		end
 
+		local addedLen = #sep + #hexStr
+		if currentLen + addedLen > maxBodyLen then
+			flush()
+			sep = ""
+			addedLen = #hexStr
+			newLineLen = #prefix + #hexStr
+		end
+
+		if sep ~= "" then
+			current[#current + 1] = sep
+		end
 		current[#current + 1] = hexStr
 		currentLen = currentLen + addedLen
+		lineLen = newLineLen
 	end
 
 	pushHex(totalLen)
@@ -198,7 +222,7 @@ local function saveToModules(compressedBuffer)
 		local val = 0
 		local mult = 1
 		for j = 0, 5 do
-			local b = (i + j < totalLen) and buffer.readu8(compressedBuffer, i + j) or 0
+			local b = (i + j < totalLen) and buffer.readu8(streamBuffer, i + j) or 0
 			val = val + b * mult
 			mult = mult * 256
 		end
@@ -228,36 +252,49 @@ local function unpackU48(packed)
 	return bytes
 end
 
-local function load(targetPart, compressedBytes)
-	local result = Zstd.decompress(compressedBytes)
+local function load(targetPart, streamBytes)
 	local min, max = getBoundingBox(targetPart)
 
-	local paletteCount = result[1]
+	local paletteCount = streamBytes[1]
 	local palette = {}
 	for i = 0, paletteCount - 1 do
-		palette[i] = WaterMaterial[result[2 + i]]
+		palette[i] = WaterMaterial[streamBytes[2 + i]]
 	end
-	local id = 2 + paletteCount
+	local cursor = 2 + paletteCount
+
+	local materials = {}
+	local occupancy = {}
+	for x = 1, CHUNK_SIZE do
+		materials[x] = {}
+		occupancy[x] = {}
+		for y = 1, CHUNK_SIZE do
+			materials[x][y] = {}
+			occupancy[x][y] = {}
+		end
+	end
+
+	local chunkBytes = {}
 
 	for i = min.X, max.X, CHUNK_INCREMENT do
 		for j = min.Y, max.Y, CHUNK_INCREMENT do
 			for k = min.Z, max.Z, CHUNK_INCREMENT do
-				local flag = result[id]
-				id = id + 1
+				local lo = streamBytes[cursor] or 0
+				local hi = streamBytes[cursor + 1] or 0
+				cursor = cursor + 2
 
-				if flag ~= 0 then
-					local chunk = Vector3.new(i, j, k)
-					local materials = {}
-					local occupancy = {}
-
-					for x = 1, CHUNK_SIZE do
-						materials[x] = {}
-						occupancy[x] = {}
-						for y = 1, CHUNK_SIZE do
-							materials[x][y] = {}
-							occupancy[x][y] = {}
-						end
+				local cLen = lo + hi * 256
+				if cLen > 0 then
+					for b = 1, cLen do
+						chunkBytes[b] = streamBytes[cursor + b - 1]
 					end
+					
+					for b = cLen + 1, #chunkBytes do
+						chunkBytes[b] = nil
+					end
+					cursor = cursor + cLen
+
+					local result = Zstd.decompress(chunkBytes)
+					local id = 1
 
 					for y = 1, CHUNK_SIZE do
 						for x = 1, CHUNK_SIZE do
@@ -271,11 +308,13 @@ local function load(targetPart, compressedBytes)
 					end
 
 					Terrain:WriteVoxels(
-						Region3.new(chunk, chunk + CHUNK_OFFSET),
+						Region3.new(Vector3.new(i, j, k), Vector3.new(i, j, k) + CHUNK_OFFSET),
 						4,
 						materials,
 						occupancy
 					)
+
+					wait()
 				end
 			end
 		end
@@ -306,8 +345,8 @@ local function loadFromModules(targetPart)
 end
 
 if not RunService:IsRunning() then
-	local compressedBuffer = save(part)
-	saveToModules(compressedBuffer)
+	local streamBuffer = save(part)
+	saveToModules(streamBuffer)
 else
 	loadFromModules(part)
 end
